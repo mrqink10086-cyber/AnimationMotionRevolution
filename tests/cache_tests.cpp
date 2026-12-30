@@ -1,4 +1,5 @@
 #include "MotionCache.h"
+#include "MotionSafety.h"
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -58,6 +59,71 @@ namespace
         CHECK(retired.size() == 1 && cache.Lookup(&character, &graph, "clip") == second);
         cache.Clear();
         CHECK(!cache.Lookup(&character, &graph, "clip") && held.data == first);
+    }
+
+    void RemovedRuntimeIdentity()
+    {
+        Cache cache;
+        int character{}, graph{}, a{}, b{}, generator{}, other{};
+        cache.RegisterCharacter(&character);
+        auto ticket = cache.Begin(&character, &graph);
+        cache.Activate(ticket, "clip", &a, MakeData(1), &other);
+        cache.Activate(ticket, "clip", &a, MakeData(2), &generator);
+        auto first = cache.LookupBinding(&character, &graph, "clip").runtime;
+        cache.Activate(ticket, "clip", &a, MakeData(3), &generator);
+        auto second = cache.LookupBinding(&character, &graph, "clip").runtime;
+        std::vector<Cache::RuntimeOwner> removed;
+        cache.Activate(ticket, "clip", &b, MakeData(4), &generator, &removed);
+        CHECK(removed.size() == 2 && removed[0] == first && removed[1] == second);
+        CHECK(!cache.Deactivate(ticket, "clip", &a, &generator));
+        auto replacement = cache.LookupBinding(&character, &graph, "clip").runtime;
+        cache.Activate(ticket, "clip", &b, MakeData(5), &generator);
+        auto latest = cache.LookupBinding(&character, &graph, "clip").runtime;
+        CHECK(cache.Deactivate(ticket, "clip", &b, &generator) == latest);
+        auto orphaned = cache.DeactivateGenerator(ticket, "clip", &generator);
+        CHECK(orphaned.size() == 1 && orphaned.front() == replacement);
+        CHECK(cache.Lookup(&character, &graph, "clip")->value == 1);
+    }
+
+    void MotionSafety()
+    {
+        struct Point { float x, y, z; };
+        CHECK(amr::SafeMotionPoint(Point{100, -500, 10}));
+        CHECK(!amr::SafeMotionPoint(Point{3e38f, 0, 0}));
+        CHECK(!amr::SafeMotionPoint(Point{0, NAN, 0}));
+        CHECK(!amr::FinitePoint(Point{0, 0, INFINITY}));
+        amr::MotionOrder order{2};
+        CHECK(order.Stale(1, 0, .3f, .4f));
+        CHECK(order.Stale(1, 0, .9f, .1f));
+        CHECK(order.Stale(3, 1, .3f, .4f));
+        CHECK(!order.Stale(3, 2, .1f, .9f));
+        CHECK(!order.Stale(3, 1, .5f, .4f));
+    }
+
+    void ConcurrentPublication()
+    {
+        amr::GraphUpdates updates;
+        bool desired = true, published = false;
+        int writes = 0;
+        updates.Refresh(1, [&] {
+            const bool snapshot = desired;
+            if (++writes == 1) {
+                std::thread change([&] {
+                    desired = false;
+                    updates.Refresh(1, [] { CHECK(false); });
+                });
+                change.join();
+                updates.Refresh(1, [] { CHECK(false); });
+                updates.Refresh(2, [&] { CHECK(writes == 1); });
+            }
+            published = snapshot;
+        });
+        CHECK(writes == 2 && !published);
+        try {
+            updates.Refresh(1, [] { throw std::bad_alloc{}; });
+        } catch (const std::bad_alloc&) {}
+        updates.Refresh(1, [&] { ++writes; });
+        CHECK(writes == 3);
     }
 
     void DestructionAndRetirementOutsideLocks()
@@ -120,6 +186,9 @@ namespace
 int main()
 {
     PlaybackOrderingAndSnapshots();
+    RemovedRuntimeIdentity();
+    MotionSafety();
+    ConcurrentPublication();
     DestructionAndRetirementOutsideLocks();
     ConcurrentReadersWritersAndClear();
     std::cout << "MotionCache host tests passed\n";

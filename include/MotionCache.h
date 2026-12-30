@@ -92,7 +92,7 @@ namespace amr
 
         void Activate(Ticket a_ticket,
             std::string_view a_clip, const void* a_animation, Snapshot a_data,
-            const void* a_generator = nullptr)
+            const void* a_generator = nullptr, std::vector<RuntimeOwner>* a_removed = nullptr)
         {
             const auto a_character = a_ticket.character;
             const auto a_graph = a_ticket.graph;
@@ -123,8 +123,14 @@ namespace amr
                 if (a_generator) {
                     bindings.reserve(bindings.size() + 1);
                     retiredBindings.reserve(bindings.size());
+                    if (a_removed) {
+                        a_removed->reserve(a_removed->size() + bindings.size());
+                    }
                     for (auto binding = bindings.begin(); binding != bindings.end();) {
                         if (binding->generator == a_generator && binding->animation != a_animation) {
+                            if (a_removed) {
+                                a_removed->push_back(binding->runtime);
+                            }
                             retiredBindings.push_back(std::move(*binding));
                             binding = bindings.erase(binding);
                         } else {
@@ -242,7 +248,7 @@ namespace amr
             return result;
         }
 
-        void Deactivate(Ticket a_ticket, std::string_view a_clip, const void* a_animation,
+        RuntimeOwner Deactivate(Ticket a_ticket, std::string_view a_clip, const void* a_animation,
             const void* a_generator = nullptr)
         {
             const auto a_character = a_ticket.character;
@@ -253,16 +259,16 @@ namespace amr
             auto& shard = GetShard(a_character);
             std::lock_guard guard(shard.mutex);
             if (!IsCurrent(shard, a_ticket)) {
-                return;
+                return {};
             }
             const auto character = shard.characters.find(a_character);
             if (character == shard.characters.end() || character->second.graph != a_graph) {
-                return;
+                return {};
             }
             auto& clips = character->second.clips;
             const auto clip = clips.find(a_clip);
             if (clip == clips.end()) {
-                return;
+                return {};
             }
             auto& bindings = clip->second;
             const auto binding = std::find_if(bindings.rbegin(), bindings.rend(),
@@ -281,6 +287,7 @@ namespace amr
                     shard.characters.erase(character);
                 }
             }
+            return retiredRuntime;
         }
 
         std::vector<RuntimeOwner> DeactivateGenerator(Ticket a_ticket, std::string_view a_clip,

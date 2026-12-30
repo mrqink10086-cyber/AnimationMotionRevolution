@@ -2,6 +2,7 @@
 
 #include "AnimMotionHandler.h"
 #include "MotionCache.h"
+#include "MotionSafety.h"
 #include "ParsedAnimation.h"
 #include "Settings.h"
 #ifdef AMR_ENABLE_TRUEHUD_DEBUG
@@ -65,12 +66,12 @@ namespace hooks
 
 		struct BindingRuntime
 		{
-				// Runtime state belongs to one activation. The mutex protects only snapshot
-				// and commit; engine calls run outside it. A revision check prevents concurrent
-				// callbacks from overwriting a newer transition. A binding view pins the
-				// runtime after deactivation so an in-flight callback can finish safely.
+			// Runtime state belongs to one activation. The mutex protects only snapshot
+			// and commit; engine calls run outside it. A revision check prevents concurrent
+			// callbacks from overwriting a newer transition. A binding view pins the
+			// runtime after deactivation so an in-flight callback can finish safely.
 			std::mutex mutex;
-				std::uint64_t revision{ 0 };
+			amr::MotionOrder order;
 			TranslationRuntimeState state;
 		};
 
@@ -103,41 +104,49 @@ namespace hooks
 			if (!a_actor) {
 				return false;
 			}
-				try {
-					for (const auto& runtime : GetCache().RuntimeSnapshot()) {
-						if (!runtime) {
-							continue;
-						}
-						std::lock_guard guard(runtime->mutex);
-						const auto& state = runtime->state;
-						if (state.wasWarping && state.owner == a_actor) {
-							return true;
-						}
-					}
-				} catch (...) {
-					// This is only a behavior-graph diagnostic variable. A failed snapshot
-					// must not interfere with motion processing.
-				}
-			return false;
-		}
-
-		void UpdateWarpingForRemovedBindings(const std::vector<Cache::RuntimeOwner>& a_runtimes)
-		{
-			for (const auto& runtime : a_runtimes) {
+			for (const auto& runtime : GetCache().RuntimeSnapshot()) {
 				if (!runtime) {
 					continue;
 				}
-				RE::ActorHandle owner{};
-				bool wasWarping = false;
-				{
-					std::lock_guard guard(runtime->mutex);
-					owner = runtime->state.owner;
-					wasWarping = runtime->state.wasWarping;
-				}
-				if (wasWarping && owner) {
-					SetWarpingGraphVariable(owner, AnyWarping(owner));
+				std::lock_guard guard(runtime->mutex);
+				if (runtime->state.wasWarping && runtime->state.owner == a_actor) {
+					return true;
 				}
 			}
+			return false;
+		}
+
+		void RefreshWarping(RE::ActorHandle owner) noexcept
+		{
+			if (!owner) {
+				return;
+			}
+			try {
+				static amr::GraphUpdates updates;
+				std::optional<bool> published;
+				updates.Refresh(owner.native_handle(), [&] {
+					const bool enabled = AnyWarping(owner);
+					if (published != enabled) {
+						SetWarpingGraphVariable(owner, enabled);
+						published = enabled;
+					}
+				});
+			} catch (...) {
+				// Keep the previous optional graph value if a snapshot fails.
+			}
+		}
+
+		void RefreshRemoved(const Cache::RuntimeOwner& runtime)
+		{
+			if (!runtime) {
+				return;
+			}
+			RE::ActorHandle owner{};
+			{
+				std::lock_guard guard(runtime->mutex);
+				owner = runtime->state.owner;
+			}
+			RefreshWarping(owner);
 		}
 
 		const RE::hkaAnimation* GetBoundAnimation(const RE::hkbClipGenerator* a_clip)
@@ -168,39 +177,19 @@ namespace hooks
 								logger::warn("Ignoring malformed warp control in animation '{}' at {}: '{}'", a_clip->animationName.c_str(), annotation.time, text);
 							}
 						});
-					const auto previous = cache.FindGeneratorBinding(
-						hkbCharacter, hkbCharacter->behaviorGraph.get(), ClipName(a_clip->name), a_clip);
-					RE::ActorHandle previousOwner{};
-					bool previousWasWarping = false;
-					if (previous.runtime) {
-						std::lock_guard guard(previous.runtime->mutex);
-						previousOwner = previous.runtime->state.owner;
-						previousWasWarping = previous.runtime->state.wasWarping;
-					}
-					bool bindingReplaced = false;
+					std::vector<Cache::RuntimeOwner> retired;
 					if (HasMotion(*parsed)) {
-						bindingReplaced = previous.data && previous.animation != boundAnimation;
-						cache.Activate(ticket, ClipName(a_clip->name), boundAnimation, std::move(parsed), a_clip);
+						cache.Activate(ticket, ClipName(a_clip->name), boundAnimation, std::move(parsed), a_clip, &retired);
 					} else {
-						const auto retired = cache.DeactivateGenerator(
+						retired = cache.DeactivateGenerator(
 							ticket, ClipName(a_clip->name), a_clip);
-						UpdateWarpingForRemovedBindings(retired);
 					}
-					if (bindingReplaced && previousWasWarping && previousOwner) {
-						SetWarpingGraphVariable(previousOwner, AnyWarping(previousOwner));
+					for (const auto& runtime : retired) {
+						RefreshRemoved(runtime);
 					}
 				} catch (const std::exception& error) {
 					if (activeCache) {
-						activeCache->RetireCharacter(ticket, [](const Cache::RuntimeOwner& runtime) {
-							RE::ActorHandle owner{};
-							{
-								std::lock_guard guard(runtime->mutex);
-								owner = runtime->state.owner;
-							}
-							if (owner) {
-								SetWarpingGraphVariable(owner, AnyWarping(owner));
-							}
-						});
+						activeCache->RetireCharacter(ticket, RefreshRemoved);
 					}
 					logger::error("Cannot cache animation {}: {}", a_clip->animationName.c_str(), error.what());
 				}
@@ -214,18 +203,19 @@ namespace hooks
 		{
 			const auto* boundAnimation = GetBoundAnimation(a_clip);
 			const auto* hkbCharacter = a_context ? a_context->character : nullptr;
-			if (boundAnimation && hkbCharacter) {
+			if (a_clip && hkbCharacter) {
 				auto& cache = GetCache();
 				const auto ticket = cache.GetTicket(hkbCharacter, hkbCharacter->behaviorGraph.get());
-				auto binding = cache.FindBinding(hkbCharacter, hkbCharacter->behaviorGraph.get(), ClipName(a_clip->name), boundAnimation, a_clip);
-				RE::ActorHandle owner{};
-				if (binding.runtime) {
-					std::lock_guard guard(binding.runtime->mutex);
-					owner = binding.runtime->state.owner;
-				}
-				cache.Deactivate(ticket, ClipName(a_clip->name), boundAnimation, a_clip);
-				if (owner) {
-					SetWarpingGraphVariable(owner, AnyWarping(owner));
+				if (boundAnimation) {
+					RefreshRemoved(cache.Deactivate(ticket, ClipName(a_clip->name), boundAnimation, a_clip));
+				} else {
+					try {
+						for (const auto& runtime : cache.DeactivateGenerator(ticket, ClipName(a_clip->name), a_clip)) {
+							RefreshRemoved(runtime);
+						}
+					} catch (const std::bad_alloc&) {
+						cache.RetireCharacter(ticket, RefreshRemoved);
+					}
 				}
 			}
 			hkbClipGenerator::ResetIgnoreStartTime(a_clip);
@@ -342,7 +332,8 @@ namespace hooks
 
 			const RE::NiPoint3 targetOffset = target->GetPosition() - a_origin;
 			const float targetDistance = HorizontalLength(targetOffset);
-			if (targetDistance > limits.maximumDistance) {
+			if (!amr::FinitePoint(targetOffset) || !std::isfinite(targetDistance) ||
+				targetDistance > limits.maximumDistance) {
 				return result;
 			}
 
@@ -360,18 +351,20 @@ namespace hooks
 			const RE::NiPoint3 authoredWindow =
 				a_segment.endTranslation - a_authoredCursor;
 			const float authoredDistance = HorizontalLength(authoredWindow);
-			if (authoredDistance < settings::motionWarping::minimumAuthoredDistance ||
+			if (!std::isfinite(authoredDistance) ||
+				authoredDistance < settings::motionWarping::minimumAuthoredDistance ||
 				authoredDistance <= kVectorEpsilon) {
 				return result;
 			}
 
 			const RE::NiPoint3 authoredWorld = LocalToWorld(authoredWindow, a_originYaw);
 			if (targetDistance > kVectorEpsilon) {
-				const float cosine = std::clamp(
-					(authoredWorld.x * targetOffset.x + authoredWorld.y * targetOffset.y) /
-						(authoredDistance * targetDistance),
-					-1.0F,
-					1.0F);
+				const float denominator = authoredDistance * targetDistance;
+				const float dot = authoredWorld.x * targetOffset.x + authoredWorld.y * targetOffset.y;
+				if (!std::isfinite(dot) || !std::isfinite(denominator) || denominator <= 0.0F) {
+					return result;
+				}
+				const float cosine = std::clamp(dot / denominator, -1.0F, 1.0F);
 				const float angle =
 					std::acos(cosine) * 180.0F / std::numbers::pi_v<float>;
 				if (angle > limits.maximumAngleDegrees) {
@@ -383,6 +376,9 @@ namespace hooks
 				0.0F,
 				targetDistance - settings::motionWarping::stopDistance);
 			const float requestedScale = desiredDistance / authoredDistance;
+			if (!std::isfinite(requestedScale)) {
+				return result;
+			}
 			result.applied = true;
 			result.scale = std::clamp(
 				requestedScale,
@@ -616,23 +612,22 @@ namespace hooks
 			const float scale = RE::bhkWorld::GetWorldScale();
 			const float startZ = a_position.z + settings::edgeProtection::startHeight;
 			const float endZ = startZ - settings::edgeProtection::downwardRange;
+			const RE::NiPoint3 from{ a_position.x * scale, a_position.y * scale, startZ * scale };
+			const RE::NiPoint3 to{ from.x, from.y, endZ * scale };
+			if (!amr::SafeMotionPoint(a_position) || !std::isfinite(scale) || scale <= 0.0F ||
+				!amr::SafeMotionPoint(from) || !amr::SafeMotionPoint(to) ||
+				!std::isfinite(startZ - endZ)) {
+				result.hasGround = false;
+				result.hasWorld = false;
+				return result;
+			}
 			result.startZ = startZ;
 			result.endZ = endZ;
 			result.worldScale = scale;
 
 			RE::bhkPickData pick{};
-			pick.rayInput.from = RE::hkVector4{
-				a_position.x * scale,
-				a_position.y * scale,
-				startZ * scale,
-				0.0F
-			};
-			pick.rayInput.to = RE::hkVector4{
-				a_position.x * scale,
-				a_position.y * scale,
-				endZ * scale,
-				0.0F
-			};
+			pick.rayInput.from = RE::hkVector4{ from.x, from.y, from.z, 0.0F };
+			pick.rayInput.to = RE::hkVector4{ to.x, to.y, to.z, 0.0F };
 			RE::CFilter actorFilter{};
 			a_character->GetCollisionFilterInfo(actorFilter);
 			const auto collisionGroup = static_cast<std::uint16_t>(actorFilter.filter >> 16);
@@ -644,6 +639,9 @@ namespace hooks
 			world->PickObject(pick);
 			result.hasGround = pick.rayOutput.HasHit();
 			result.hitFraction = pick.rayOutput.hitFraction;
+			if (result.hasGround && !(result.hitFraction >= 0.0F && result.hitFraction <= 1.0F)) {
+				result.hasGround = false;
+			}
 			if (result.hasGround) {
 				result.hitPosition = {
 					a_position.x,
@@ -654,7 +652,7 @@ namespace hooks
 			return result;
 		}
 
-			void ApplyTranslationModifiers(
+			bool ApplyTranslationModifiers(
 				const AnimMotionData& a_motionData,
 					bool a_hasVerticalMotion,
 				float a_motionTime,
@@ -691,7 +689,7 @@ namespace hooks
 			if (state.previousMotionTime >= 0.0F &&
 				std::abs(a_motionTime - state.previousMotionTime) <= kMotionTimeEpsilon) {
 				a_translation = state.lastOutput;
-				return;
+				return true;
 			}
 
 			const bool isAttacking = a_character->IsAttacking();
@@ -707,6 +705,9 @@ namespace hooks
 				activeWarpSegment,
 				warpApplied,
 				warpSegmentChanged);
+			if (!amr::SafeMotionPoint(warped) || !std::isfinite(state.warpScale)) {
+				return false;
+			}
 #ifdef AMR_ENABLE_TRUEHUD_DEBUG
 			const bool warpSegmentEnabled =
 				activeWarpSegment.segment &&
@@ -730,11 +731,14 @@ namespace hooks
 				}
 				const auto actorPosition = a_character->GetPosition();
 				const float actorYaw = a_character->GetAngleZ();
-				truehud::DrawMotionWarp(
-					actorPosition,
-					authoredSegment,
-					warpApplied ? std::addressof(warpedSegment) : nullptr,
-					actorYaw);
+				if (amr::SafeMotionPoint(authoredSegment) && amr::SafeMotionPoint(warpedSegment) &&
+					amr::SafeMotionPoint(actorPosition) && std::isfinite(actorYaw)) {
+					truehud::DrawMotionWarp(
+						actorPosition,
+						authoredSegment,
+						warpApplied ? std::addressof(warpedSegment) : nullptr,
+						actorYaw);
+				}
 			}
 #endif
 			if (state.previousMotionTime >= 0.0F &&
@@ -751,6 +755,9 @@ namespace hooks
 			RE::NiPoint3 output = warped - state.blockedOffset;
 			const RE::NiPoint3 localDelta = output - state.lastOutput;
 			const RE::NiPoint3 intendedLocalDelta = warped - state.lastWarped;
+			if (!amr::SafeMotionPoint(output) || !amr::FinitePoint(localDelta) || !amr::FinitePoint(intendedLocalDelta)) {
+				return false;
+			}
 
 			if (settings::edgeProtection::enableForAttackAnimations && isAttacking &&
 				!hasVerticalMotion &&
@@ -775,7 +782,7 @@ namespace hooks
 
 				const auto probe = ProbeGroundAt(a_character, probePosition);
 #ifdef AMR_ENABLE_TRUEHUD_DEBUG
-				if (settings::edgeProtection::debugDraw) {
+				if (probe.hasWorld && settings::edgeProtection::debugDraw) {
 					const RE::NiPoint3 rayStart{
 						probePosition.x, probePosition.y, probe.startZ
 					};
@@ -831,6 +838,7 @@ namespace hooks
 			state.lastWarped = warped;
 			state.lastOutput = output;
 			a_translation = output;
+			return amr::FinitePoint(state.blockedOffset);
 		}
 
 		void ProcessTranslationDataHook(
@@ -840,72 +848,91 @@ namespace hooks
 			const RE::BSFixedString* a_clipName,
 			RE::Character* a_character)
 		{
-				const auto activeGraph = amr::abi::ActiveGraph(a_character);
-				auto* hkbCharacter = activeGraph ? std::addressof(activeGraph->characterInstance) : nullptr;
-				const auto binding = hkbCharacter && a_clipName ?
-				GetCache().LookupBinding(hkbCharacter, hkbCharacter->behaviorGraph.get(), ClipName(*a_clipName)) : Cache::BindingView{};
+			if (!std::isfinite(a_motionTime)) {
+				a_translation = {};
+				return;
+			}
+			static std::atomic<std::uint64_t> nextRequest{};
+			const auto request = nextRequest.fetch_add(1, std::memory_order_relaxed) + 1;
+			const auto activeGraph = amr::abi::ActiveGraph(a_character);
+			auto* hkbCharacter = activeGraph ? std::addressof(activeGraph->characterInstance) : nullptr;
+			const auto binding = hkbCharacter && a_clipName ?
+									 GetCache().LookupBinding(hkbCharacter, hkbCharacter->behaviorGraph.get(), ClipName(*a_clipName)) :
+									 Cache::BindingView{};
 			if (binding.data && binding.runtime && a_character &&
 				binding.data->motion.SampleTranslation(a_motionTime, a_translation)) {
-					const auto authoredTranslation = a_translation;
-					RE::ActorHandle previousOwner{};
-					RE::ActorHandle currentOwner{};
-					bool updateWarpingVariable = false;
-					for (;;) {
-						TranslationRuntimeState state;
-						std::uint64_t revision = 0;
-							RE::ActorHandle ownerBefore{};
-							bool wasWarpingBefore = false;
-						{
-							std::lock_guard guard(binding.runtime->mutex);
-							state = binding.runtime->state;
-							revision = binding.runtime->revision;
-						}
-							ownerBefore = state.owner;
-							wasWarpingBefore = state.wasWarping;
-
-						// This transition may query actor state and physics. Keep the runtime
-						// mutex unlocked during all engine calls; retry if another callback
-						// commits first.
-						a_translation = authoredTranslation;
-						ApplyTranslationModifiers(
-							binding.data->motion,
-								binding.data->hasVerticalMotion,
-							a_motionTime,
-							state,
-							a_character,
-							a_translation,
-							a_clipName->c_str());
-
-						{
-							std::lock_guard guard(binding.runtime->mutex);
-							if (revision != binding.runtime->revision) {
-								continue;
-							}
-							binding.runtime->state = std::move(state);
-							++binding.runtime->revision;
-								currentOwner = binding.runtime->state.owner;
-								previousOwner = ownerBefore;
-								updateWarpingVariable =
-									wasWarpingBefore != binding.runtime->state.wasWarping ||
-									ownerBefore != binding.runtime->state.owner;
-						}
-						break;
-				}
-					if (updateWarpingVariable) {
-						if (previousOwner) {
-							SetWarpingGraphVariable(previousOwner, AnyWarping(previousOwner));
-						}
-						if (currentOwner && currentOwner != previousOwner) {
-							SetWarpingGraphVariable(currentOwner, AnyWarping(currentOwner));
+				const auto authoredTranslation = a_translation;
+				RE::ActorHandle previousOwner{};
+				RE::ActorHandle currentOwner{};
+				bool updateWarpingVariable = false;
+				bool retrying = false;
+				for (;;) {
+					TranslationRuntimeState state;
+					std::uint64_t revision = 0;
+					RE::ActorHandle ownerBefore{};
+					bool wasWarpingBefore = false;
+					{
+						std::lock_guard guard(binding.runtime->mutex);
+						state = binding.runtime->state;
+						revision = binding.runtime->order.committed;
+						if (request <= revision || !amr::SafeMotionPoint(authoredTranslation) ||
+							(retrying && a_motionTime < state.previousMotionTime)) {
+							a_translation = state.lastOutput;
+							return;
 						}
 					}
+					ownerBefore = state.owner;
+					wasWarpingBefore = state.wasWarping;
+
+					// This transition may query actor state and physics. Keep the runtime
+					// mutex unlocked during all engine calls; retry if another callback
+					// commits first.
+					a_translation = authoredTranslation;
+					const bool valid = ApplyTranslationModifiers(
+						binding.data->motion,
+						binding.data->hasVerticalMotion,
+						a_motionTime,
+						state,
+						a_character,
+						a_translation,
+						a_clipName->c_str());
+
+					{
+						std::lock_guard guard(binding.runtime->mutex);
+						const auto& latest = binding.runtime->state;
+						if (!valid || binding.runtime->order.Stale(request, revision, a_motionTime, latest.previousMotionTime)) {
+							a_translation = latest.lastOutput;
+							return;
+						}
+						if (revision != binding.runtime->order.committed) {
+							retrying = true;
+							continue;
+						}
+						binding.runtime->state = std::move(state);
+						binding.runtime->order.committed = request;
+						currentOwner = binding.runtime->state.owner;
+						previousOwner = ownerBefore;
+						updateWarpingVariable =
+							wasWarpingBefore != binding.runtime->state.wasWarping ||
+							ownerBefore != binding.runtime->state.owner;
+					}
+					break;
+				}
+				if (updateWarpingVariable) {
+					if (previousOwner) {
+						RefreshWarping(previousOwner);
+					}
+					if (currentOwner && currentOwner != previousOwner) {
+						RefreshWarping(currentOwner);
+					}
+				}
 				return;
 			}
 
 			const bool hasVanillaMotion = a_container &&
-				(a_container->translationDataPtr & ~std::uintptr_t{ 1 }) &&
-				a_container->translationSegCount >
-				static_cast<std::uint32_t>(a_container->IsTranslationDataAligned());
+										  (a_container->translationDataPtr & ~std::uintptr_t{ 1 }) &&
+										  a_container->translationSegCount >
+											  static_cast<std::uint32_t>(a_container->IsTranslationDataAligned());
 			if (hasVanillaMotion) {
 				MotionDataContainer::ProcessTranslationData(
 					std::addressof(a_container->translationDataPtr),
@@ -924,14 +951,26 @@ namespace hooks
 			const RE::BSFixedString* a_clipName,
 			RE::Character* a_character)
 		{
-				const auto activeGraph = amr::abi::ActiveGraph(a_character);
-				auto* hkbCharacter = activeGraph ? std::addressof(activeGraph->characterInstance) : nullptr;
-				const auto binding = hkbCharacter && a_clipName ?
-				GetCache().LookupBinding(hkbCharacter, hkbCharacter->behaviorGraph.get(), ClipName(*a_clipName)) : Cache::BindingView{};
+			if (!std::isfinite(a_motionTime)) {
+				a_rotation = RE::NiQuaternion{ 1.0F, 0.0F, 0.0F, 0.0F };
+				return;
+			}
+			const auto activeGraph = amr::abi::ActiveGraph(a_character);
+			auto* hkbCharacter = activeGraph ? std::addressof(activeGraph->characterInstance) : nullptr;
+			const auto binding = hkbCharacter && a_clipName ?
+									 GetCache().LookupBinding(hkbCharacter, hkbCharacter->behaviorGraph.get(), ClipName(*a_clipName)) :
+									 Cache::BindingView{};
 			if (binding.data && binding.data->motion.SampleRotation(a_motionTime, a_rotation,
-					[](RE::NiQuaternion& a_out, float a_progress, const RE::NiQuaternion& a_previous, const RE::NiQuaternion& a_current) {
-						MotionDataContainer::InterpolateRotation(a_out, a_progress, a_previous, a_current);
-					})) {
+									[](RE::NiQuaternion& a_out, float a_progress, const RE::NiQuaternion& a_previous, const RE::NiQuaternion& a_current) {
+										if (!std::isfinite(a_progress)) {
+											a_out = a_previous;
+											return;
+										}
+										MotionDataContainer::InterpolateRotation(a_out, a_progress, a_previous, a_current);
+										if (!amr::FinitePoint(a_out) || !std::isfinite(a_out.w)) {
+											a_out = a_previous;
+										}
+									})) {
 				return;
 			}
 
@@ -949,7 +988,6 @@ namespace hooks
 
 			a_rotation = RE::NiQuaternion{ 1.0F, 0.0F, 0.0F, 0.0F };
 		}
-
 	}
 
 		void hkbClipGenerator::ComputeStartTime_Hook(
@@ -989,6 +1027,9 @@ namespace hooks
 		RE::BShkbAnimationGraph* CreateGraph(RE::BShkbAnimationGraph* a_graph, RE::TESObjectREFR* a_holder, bool a_flag)
 		{
 			auto* graph = OriginalCreateGraph(a_graph, a_holder, a_flag);
+			if (!graph) {
+				return nullptr;
+			}
 			try {
 				GetCache().RegisterCharacter(&graph->characterInstance);
 			} catch (const std::exception& error) {
